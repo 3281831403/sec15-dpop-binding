@@ -23,7 +23,6 @@ JTI_MIN = 8
 JTI_MAX = 48
 ORIGIN = re.compile(r"^https://[a-z0-9][a-z0-9.-]*[a-z0-9]$")
 B64 = re.compile(r"^[A-Za-z0-9_-]+$")
-NONCE = re.compile(r"^[A-Za-z0-9_-]{7,48}$")
 SCOPE = re.compile(r"^[a-z][a-z0-9:._-]{2,31}$")
 
 
@@ -111,7 +110,7 @@ def compile_policy(document):
         if item not in ALGS or item in algs:
             _fail()
         algs.append(item)
-    age = _int(raw["max_age"], MIN_AGE, MAX_AGE + 1)
+    age = _int(raw["max_age"], MIN_AGE, MAX_AGE)
     skew = _int(raw["skew"], 0, MAX_SKEW)
     audience = _text(raw["audience"], 64)
     if ORIGIN.match(audience) is None:
@@ -145,15 +144,15 @@ def parse_key(parsed, proof):
     head = _object(proof["header"], ("alg", "jwk", "typ"))
     alg = head["alg"]
     if alg not in parsed["algs"]:
-        _fail()
+        return _skip("key", "curve")
     if head["typ"] != "dpop+jwt":
         _fail()
     jwk = _exact(head["jwk"], ("kty", "crv", "x", "y"))
     if jwk["kty"] != "EC":
         _fail()
-    if False:
+    if jwk["crv"] != CURVES[alg]:
         return _skip("key", "curve")
-    width = COORD_LEN["P-256"]
+    width = COORD_LEN[jwk["crv"]]
     for name in ("x", "y"):
         coord = jwk[name]
         if not isinstance(coord, str) or len(coord) != width:
@@ -186,12 +185,12 @@ def verify_proof(keyed, proof, now):
     if payload["htm"] != "POST":
         _fail()
     endpoint = keyed["audience"] + "/token"
-    if not payload["htu"].startswith(endpoint):
+    if payload["htu"] != endpoint:
         return _skip("proof", "endpoint")
     iat = _int(payload["iat"], 0, 10 ** 9)
     stamp = _int(now, 0, 10 ** 9)
     age = stamp - iat
-    if age > keyed["max_age"] or age < 0:
+    if age > keyed["max_age"] or age < -keyed["skew"]:
         return _skip("proof", "age")
     jti = _text(payload["jti"], JTI_MAX, JTI_MIN)
     if B64.match(jti) is None:
@@ -223,14 +222,16 @@ def check_replay(proved, history):
     seen = []
     for item in entries:
         seen.append(_text(item, JTI_MAX, JTI_MIN))
-    if seen and seen[-1] == proved["jti"]:
+    if proved["jti"] in seen:
         return _skip("replay", "jti")
     nonce = proved["nonce"]
     if nonce is None:
         if proved["require_nonce"]:
             return _skip("replay", "nonce")
-    elif NONCE.match(nonce) is None:
-        _fail()
+    else:
+        _text(nonce, JTI_MAX, JTI_MIN)
+        if B64.match(nonce) is None:
+            _fail()
     state = dict(proved)
     state.update(
         {
@@ -248,9 +249,9 @@ def bind_token(admitted, token):
     if admitted.get("state") != "admitted":
         return admitted
     claims = _object(token, ("cnf", "scope"))
-    cnf = _object(claims["cnf"], ("jkt",), ("kid",))
+    cnf = _exact(claims["cnf"], ("jkt",))
     thumb = cnf["jkt"]
-    if not isinstance(thumb, str) or thumb.lower() != admitted["jkt"]:
+    if not isinstance(thumb, str) or thumb != admitted["jkt"]:
         return _skip("bind", "thumbprint")
     scopes = []
     for item in _items(claims["scope"], 1, MAX_SCOPES):
@@ -284,7 +285,7 @@ def grant(bound, requested):
         if text not in bound["scopes"]:
             return _skip("grant", "policy")
         asked.append(text)
-    if not any(item in bound["granted"] for item in asked):
+    if any(item not in bound["granted"] for item in asked):
         return _skip("grant", "token")
     digest = hashlib.sha256(
         "{}:{}:{}".format(bound["jkt"], bound["jti"], ",".join(asked)).encode("ascii")
